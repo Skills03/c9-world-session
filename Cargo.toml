@@ -1,0 +1,16 @@
+[package]
+name = "c9-world-session"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "A temporary sovereign computer composed from C9-Min Worlds"
+
+[dependencies]
+c9-min = { path = "../c9-min" }
+c9-world-elegant = { path = "../c9-world-elegant" }
+opencl3 = "=0.12.3"
+rand = "=0.8.6"
+
+[profile.release]
+lto = "thin"
+strip = true
