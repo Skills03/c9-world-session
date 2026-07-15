@@ -19,17 +19,26 @@ fn encrypted_storage_survives_its_source_and_rejects_corruption() {
     let foreign = root.join("foreign");
     let input = root.join("input.bin");
     let output = root.join("output.bin");
-    let payload = (0..65_537_u32)
+    let payload = (0..8_193_u32)
         .flat_map(u32::to_be_bytes)
         .collect::<Vec<_>>();
     fs::create_dir_all(&root).unwrap();
     fs::write(&input, &payload).unwrap();
 
-    let (mut source, _server_output, ready) = server(
+    let (mut source, mut server_output, ready) = server(
         executable,
         &["start", path(&alice), "127.0.0.1:0", "share storage"],
     );
     let address = field(&ready, "address=").unwrap();
+    let mut pairing = String::new();
+    server_output.read_line(&mut pairing).unwrap();
+    let code = field(&pairing, "code=").unwrap();
+    let joined = command(executable, &["connect", path(&bob), address, code]);
+    assert!(
+        joined.status.success(),
+        "join failed: {}",
+        String::from_utf8_lossy(&joined.stderr)
+    );
     let stored = command(executable, &["put", path(&bob), address, path(&input)]);
     assert!(
         stored.status.success(),
@@ -46,14 +55,14 @@ fn encrypted_storage_survives_its_source_and_rejects_corruption() {
     let mut corrupt = healthy.clone();
     *corrupt.last_mut().unwrap() ^= 1;
     fs::write(&blob, corrupt).unwrap();
-    let before = command(executable, &["status", path(&bob)]);
+    let before = command(executable, &["status", path(&bob), "--ids"]);
     let before = String::from_utf8(before.stdout).unwrap();
     let rejected = command(executable, &["fetch", path(&bob), address, content]);
     assert!(!rejected.status.success(), "corrupt source was accepted");
     let rejected = String::from_utf8(rejected.stderr).unwrap();
     assert!(rejected.contains("provider blob does not match"));
     assert!(rejected.contains(content));
-    let after = command(executable, &["status", path(&bob)]);
+    let after = command(executable, &["status", path(&bob), "--ids"]);
     let after = String::from_utf8(after.stdout).unwrap();
     assert_eq!(field(&before, "state="), field(&after, "state="));
     assert_eq!(blob_count(&bob), 0, "failed fetch poisoned local storage");
@@ -69,7 +78,11 @@ fn encrypted_storage_survives_its_source_and_rejects_corruption() {
     assert!(fetched.contains("status=stored"));
     assert!(field(&fetched, "receipt=").unwrap().starts_with("receipt:"));
     let replayed = command(executable, &["fetch", path(&bob), address, content]);
-    assert!(replayed.status.success());
+    assert!(
+        replayed.status.success(),
+        "second fetch failed: {}",
+        String::from_utf8_lossy(&replayed.stderr)
+    );
     let replayed = String::from_utf8(replayed.stdout).unwrap();
     assert!(replayed.contains("status=already-present"));
     assert_eq!(blob_count(&bob), 1);

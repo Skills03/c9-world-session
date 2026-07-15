@@ -17,13 +17,16 @@ fn a_replica_survives_the_coordinator_and_returns_new_history() {
     let alice = root.join("alice");
     let bob = root.join("bob");
 
-    let (mut first, _first_output, first_ready) = server(
+    let (mut first, mut first_output, first_ready) = server(
         executable,
         &["start", path(&alice), "127.0.0.1:0", "survive failover"],
     );
     let first_address = field(&first_ready, "address=").unwrap();
+    let mut pairing = String::new();
+    first_output.read_line(&mut pairing).unwrap();
+    let code = field(&pairing, "code=").unwrap();
     let joined = Command::new(executable)
-        .args(["connect", path(&bob), first_address])
+        .args(["connect", path(&bob), first_address, code])
         .output()
         .unwrap();
     assert!(

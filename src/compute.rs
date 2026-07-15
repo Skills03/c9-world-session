@@ -4,10 +4,7 @@ use std::{ptr, thread, time::Instant};
 
 use c9_min::{
     canonical::Value,
-    handle::Authority,
-    id::{Id, IdKind, domain_hash},
-    record::SignedRecord,
-    runtime::{Budget, PortableImage, RunResult, Runtime, SpawnRequest},
+    id::{Id, IdKind},
 };
 use opencl3::{
     command_queue::CommandQueue,
@@ -67,78 +64,34 @@ pub(crate) fn verify_result(
     elements: u32,
     rounds: u32,
 ) -> Result<(String, Id, u64)> {
-    let fields = value
-        .as_array()
-        .filter(|fields| fields.len() == 7)
-        .ok_or(Error::Invalid("malformed compute result"))?;
-    if fields[0].as_u64() != Some(1)
-        || fields[1].as_text() != Some(backend)
-        || fields[3].as_u64() != Some(u64::from(elements))
-        || fields[4].as_u64() != Some(u64::from(rounds))
+    let field = |name| {
+        let Value::Map(fields) = value else {
+            return None;
+        };
+        fields
+            .iter()
+            .find_map(|(key, value)| (key.as_text() == Some(name)).then_some(value))
+    };
+    if field("backend").and_then(Value::as_text) != Some(backend)
+        || field("elements").and_then(Value::as_u64) != Some(u64::from(elements))
+        || field("rounds").and_then(Value::as_u64) != Some(u64::from(rounds))
     {
         return Err(Error::Invalid("compute result does not match request"));
     }
     Ok((
-        fields[2]
-            .as_text()
+        field("device")
+            .and_then(Value::as_text)
             .ok_or(Error::Invalid("malformed compute device"))?
             .to_owned(),
-        Id::from_value(&fields[5], Some(IdKind::Content)).map_err(Error::external)?,
-        fields[6]
-            .as_u64()
+        Id::from_value(
+            field("digest").ok_or(Error::Invalid("malformed compute digest"))?,
+            Some(IdKind::Content),
+        )
+        .map_err(Error::external)?,
+        field("duration_us")
+            .and_then(Value::as_u64)
             .ok_or(Error::Invalid("malformed compute duration"))?,
     ))
-}
-
-pub(crate) fn actor(
-    record: SignedRecord,
-    entrypoint: &str,
-    arguments: Value,
-    requester: Id,
-) -> Result<Value> {
-    record.verify().map_err(Error::external)?;
-    let image = PortableImage::from_record(&record).map_err(Error::external)?;
-    if image.imports().next().is_some() {
-        return Err(Error::Invalid(
-            "remote Actor requires authority that was not attached",
-        ));
-    }
-    let image_id = record.content_id().map_err(Error::external)?;
-    let nonce = domain_hash(
-        "c9-world-remote-actor",
-        1,
-        &Value::Array(vec![
-            image_id.value(),
-            requester.value(),
-            Value::text(entrypoint),
-            arguments.clone(),
-        ]),
-    )
-    .map_err(Error::external)?;
-    let mut runtime = Runtime::new();
-    runtime.install_image(record).map_err(Error::external)?;
-    let request = SpawnRequest::local(
-        entrypoint,
-        arguments,
-        Budget::new(10_000_000, 64 * 1024 * 1024, 0, 16 * 1024 * 1024),
-        nonce,
-    );
-    let mut prepared = runtime
-        .prepare_spawn(image_id, requester, request)
-        .map_err(Error::external)?;
-    let mut authority = Authority::new();
-    let actor = runtime
-        .start(&authority, &mut prepared, &mut Vec::new())
-        .map_err(Error::external)?;
-    match runtime
-        .run(&mut authority, actor, |_, _, _, _| {
-            Err(Error::Invalid("pure remote Actor attempted a Handle Call"))
-        })
-        .map_err(Error::external)?
-    {
-        RunResult::Returned(value) => Ok(value),
-        RunResult::Stopped => Err(Error::Invalid("remote Actor stopped without a result")),
-    }
 }
 
 struct Output {
@@ -262,13 +215,15 @@ fn result(
         &Value::Bytes(bytes),
     )
     .map_err(Error::external)?;
-    Ok(Value::Array(vec![
-        Value::from(1_u32),
-        Value::text(backend),
-        Value::text(output.device),
-        Value::from(elements),
-        Value::from(rounds),
-        digest.value(),
-        Value::from(start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64),
+    Ok(Value::Map(vec![
+        (Value::text("backend"), Value::text(backend)),
+        (Value::text("device"), Value::text(output.device)),
+        (Value::text("elements"), Value::from(elements)),
+        (Value::text("rounds"), Value::from(rounds)),
+        (Value::text("digest"), digest.value()),
+        (
+            Value::text("duration_us"),
+            Value::from(start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64),
+        ),
     ]))
 }

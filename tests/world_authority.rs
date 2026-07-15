@@ -64,6 +64,10 @@ fn admitted_devices_continue_exact_state_while_outsiders_cannot() {
 
     let next = run.authorize(&owner, forged).unwrap();
     run.verify_transition(&next).unwrap();
+    let mut stolen_membership = next.clone();
+    stolen_membership.epoch += 1;
+    stolen_membership.replicas.insert(replica.id());
+    assert!(next.authorize(&replica, stolen_membership).is_err());
     let mut continued = next.clone();
     continued.epoch += 1;
     let continued = next.authorize(&replica, continued).unwrap();

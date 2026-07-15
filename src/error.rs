@@ -3,6 +3,7 @@ use std::{error::Error as StdError, fmt};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     Invalid(&'static str),
+    CommitAmbiguous(String),
     External(String),
 }
 
@@ -16,6 +17,7 @@ impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Invalid(message) => formatter.write_str(message),
+            Self::CommitAmbiguous(message) => formatter.write_str(message),
             Self::External(message) => formatter.write_str(message),
         }
     }

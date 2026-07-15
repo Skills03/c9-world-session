@@ -38,6 +38,17 @@ fn durable_world_discards_an_incomplete_tail_and_rejects_tampering() {
     recovered.wait().unwrap();
     assert_eq!(fs::metadata(&log).unwrap().len(), complete);
 
+    let previous = root.join("world.log.previous");
+    fs::rename(&log, &previous).unwrap();
+    let (mut recovered, _recovered_output) = server(
+        executable,
+        &["resume", root.to_str().unwrap(), "127.0.0.1:0"],
+    );
+    recovered.kill().unwrap();
+    recovered.wait().unwrap();
+    assert!(log.exists());
+    assert!(!previous.exists());
+
     let mut bytes = fs::read(&log).unwrap();
     *bytes.last_mut().unwrap() ^= 1;
     fs::write(&log, bytes).unwrap();

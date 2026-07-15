@@ -419,15 +419,6 @@ impl WorldRun {
         self.verify()?;
         next.authorization = None;
         self.verify_state_transition(&next)?;
-        if (next.admission != self.admission
-            || next.replicas != self.replicas
-            || next.lifecycle != self.lifecycle)
-            && identity.id() != self.owner
-        {
-            return Err(Error::Invalid(
-                "only the owner may change membership or lifecycle",
-            ));
-        }
         let parent = self.authorization_id()?;
         next.authorization = Some(next.sign_state(identity, [parent])?);
         self.verify_transition(&next)?;
@@ -445,7 +436,42 @@ impl WorldRun {
         {
             return Err(Error::Invalid("WorldRun authorization chain is broken"));
         }
+        let signer = next
+            .authorization
+            .as_ref()
+            .expect("verified above")
+            .body()
+            .author();
+        if (next.admission != self.admission
+            || next.replicas != self.replicas
+            || next.lifecycle != self.lifecycle)
+            && signer != self.owner
+        {
+            return Err(Error::Invalid(
+                "only the owner may change membership or lifecycle",
+            ));
+        }
         self.verify_state_transition(next)
+    }
+
+    pub(crate) fn verify_receipt_successor(
+        &self,
+        next: &Self,
+        receipt: &SignedRecord,
+    ) -> Result<()> {
+        self.verify_transition(next)?;
+        let mut expected = self.clone();
+        expected.epoch = expected
+            .epoch
+            .checked_add(1)
+            .ok_or(Error::Invalid("epoch overflow"))?;
+        expected.activity.push(receipt.clone());
+        if expected.core()? != next.core()? {
+            return Err(Error::Invalid(
+                "Receipt successor contains unrelated changes",
+            ));
+        }
+        Ok(())
     }
 
     fn verify_state_transition(&self, next: &Self) -> Result<()> {
@@ -581,6 +607,10 @@ impl WorldRun {
 
     pub fn canonical(&self) -> Result<Value> {
         self.verify()?;
+        self.signed_state()
+    }
+
+    pub(crate) fn signed_state(&self) -> Result<Value> {
         Ok(Value::Bytes(
             self.authorization
                 .as_ref()
