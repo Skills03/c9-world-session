@@ -32,6 +32,19 @@ kernel void transform(global const uint* input, global uint* output, uint rounds
     output[i] = x;
 }"#;
 
+pub(crate) fn cpu_threads() -> usize {
+    thread::available_parallelism().map_or(1, usize::from)
+}
+
+pub(crate) fn gpu_available() -> bool {
+    get_all_devices(CL_DEVICE_TYPE_GPU).is_ok_and(|devices| {
+        devices
+            .into_iter()
+            .map(Device::new)
+            .any(|device| device.available().unwrap_or(false))
+    })
+}
+
 pub(crate) fn validate(backend: &str, elements: u32, rounds: u32) -> Result<()> {
     if !matches!(backend, "cpu" | "gpu" | "all")
         || elements == 0
@@ -101,7 +114,7 @@ struct Output {
 
 fn cpu(elements: u32, rounds: u32, seed: u32) -> Result<Output> {
     let mut values = input(elements, seed);
-    let threads = thread::available_parallelism().map_or(1, usize::from);
+    let threads = cpu_threads();
     let chunk = values.len().div_ceil(threads);
     thread::scope(|scope| {
         for values in values.chunks_mut(chunk) {

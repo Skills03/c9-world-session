@@ -5,7 +5,11 @@ use std::{
     fs,
     io::{self, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream, UdpSocket},
-    path::Path,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -31,8 +35,14 @@ use rand::{RngCore, rngs::OsRng};
 
 use crate::{
     Admission, Error, Lifecycle, Result, WorldRun,
-    durable::{PeerStore, WorldHistory},
+    compat::CompatWorkspace,
+    compute,
+    durable::{PeerStore, ReplayState, WorldHistory},
+    lifecycle::{HostControl, approve as approve_host, request_down, unix_seconds},
     pairing::{PAIRING_TTL_SECONDS, PairingWindow},
+    pool::{Pool, PoolBackend, PoolPeer, save_name},
+    presence::{Advertiser, Presence, discover, resolve},
+    relay as reverse_relay,
     spawn::{
         SpawnCapability, SpawnHost, SpawnResult, SpawnSpec, capability_contract, image_contract_id,
     },
@@ -85,6 +95,7 @@ pub fn serve_at_with_pairing(
         (None, None)
     };
     let listener = TcpListener::bind(address)?;
+    listener.set_nonblocking(true)?;
     let local = listener.local_addr()?;
     let local_endpoint = if local.ip().is_unspecified() {
         format!("127.0.0.1:{}", local.port())
@@ -92,30 +103,76 @@ pub fn serve_at_with_pairing(
         local.to_string()
     };
     store.remember_endpoint(&local_endpoint)?;
+    let advertised = advertised_address(local);
+    let invitation = pairing_code
+        .as_deref()
+        .map(|code| invite(advertised.clone(), store.identity().id(), code));
     println!(
-        "READY address={} peer={} session={} state={} epoch={}",
+        "READY address={} host_id={} peer={} session={} state={} epoch={}",
         listener.local_addr()?,
+        short_id(store.identity().id()),
         store.identity().id(),
         store.history()?.current().session,
         state_id(store.history()?.current())?,
         store.history()?.current().epoch,
     );
-    if let Some(code) = pairing_code {
-        let invitation = invite(advertised_address(local), store.identity().id(), &code);
+    if let (Some(code), Some(invitation)) = (pairing_code, invitation.as_deref()) {
         println!(
             "PAIR code={code} invite={invitation} one_time=true expires_in={PAIRING_TTL_SECONDS}s"
         );
         eprintln!("JOIN c9 join {invitation}");
     }
-    for stream in listener.incoming() {
-        match stream
-            .map_err(Error::from)
-            .and_then(|stream| serve_peer(&mut store, &mut host, &mut pairing, stream))
-        {
-            Ok(()) if once => break,
-            Ok(()) => {}
-            Err(error) if !once => eprintln!("REJECTED {error}"),
-            Err(error) => return Err(error),
+    let control = HostControl::start(&root)?;
+    let drain = control.deadline();
+    let presence = Presence::new(
+        store.identity().id(),
+        store.history()?.current().session,
+        advertised,
+        store.history()?.current().objective.clone(),
+        compute::cpu_threads(),
+        compute::gpu_available(),
+        None,
+    )?;
+    let advertiser = Advertiser::start(store.mesh_identity()?, presence)?;
+    let mut announced_drain = 0;
+    loop {
+        let draining_at = drain.load(Ordering::Acquire);
+        let now = unix_seconds()?;
+        if draining_at != 0 && now >= draining_at {
+            println!("HOST DOWN planned_disconnect={draining_at}");
+            break;
+        }
+        if draining_at != announced_drain {
+            advertiser.update_draining((draining_at != 0).then_some(draining_at))?;
+            announced_drain = draining_at;
+            if draining_at != 0 {
+                println!(
+                    "WARNING host disconnect scheduled at={draining_at} remaining={}s",
+                    draining_at.saturating_sub(now)
+                );
+            }
+        }
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(false)?;
+                match serve_peer(
+                    &mut store,
+                    &mut host,
+                    &mut pairing,
+                    &control,
+                    &drain,
+                    stream,
+                ) {
+                    Ok(()) if once => break,
+                    Ok(()) => {}
+                    Err(error) if !once => eprintln!("REJECTED {error}"),
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(error) => return Err(error.into()),
         }
     }
     Ok(())
@@ -135,6 +192,49 @@ pub fn join_at_with_invite(root: impl AsRef<Path>, invitation: &str) -> Result<S
     let (address, expected, code) = parse_invite(invitation)?;
     join_at(root, &address, Some(&code), Some(&expected))?;
     Ok(address)
+}
+
+/// Join by a complete invite or by an unambiguous signed LAN host ID.
+pub fn join_at_with_selector(root: impl AsRef<Path>, selector: &str) -> Result<String> {
+    if selector.starts_with("c9://") {
+        return join_at_with_invite(root, selector);
+    }
+    let presence = resolve(selector)?;
+    let expected = presence.principal.to_string();
+    println!(
+        "WAITING host={} address={} for owner approval (up to 2 minutes)",
+        short_id(presence.principal),
+        presence.endpoint,
+    );
+    let deadline = SystemTime::now() + Duration::from_secs(120);
+    loop {
+        match join_at(&root, &presence.endpoint, None, Some(&expected)) {
+            Ok(()) => return Ok(presence.endpoint),
+            Err(error)
+                if error.to_string().contains("approval pending")
+                    && SystemTime::now() < deadline =>
+            {
+                thread::sleep(Duration::from_secs(1));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+pub fn host_down_at(root: impl AsRef<Path>, seconds: u64) -> Result<()> {
+    let at = request_down(root, seconds)?;
+    if seconds == 0 {
+        println!("HOST shutdown requested now");
+    } else {
+        println!("WARNING host disconnects in {seconds}s at={at}");
+    }
+    Ok(())
+}
+
+pub fn host_approve_at(root: impl AsRef<Path>, device_id: &str) -> Result<()> {
+    let principal = approve_host(root, device_id)?;
+    println!("APPROVED device={principal} scope=compatibility-shell lifetime=this-host-run");
+    Ok(())
 }
 
 fn join_at(
@@ -227,6 +327,7 @@ fn advertised_address(bound: SocketAddr) -> String {
 }
 
 pub fn status_at(root: impl AsRef<Path>) -> Result<()> {
+    let root = root.as_ref();
     let store = PeerStore::open(root)?;
     let run = store.history()?.current();
     let role = if store.identity().id() == run.owner {
@@ -259,7 +360,251 @@ pub fn status_at(root: impl AsRef<Path>) -> Result<()> {
         "Availability: Local; {local}/{} Things stored here",
         things.len()
     );
+    let workspace = CompatWorkspace::open(root).map_err(Error::external)?;
+    let workspace_files = workspace.files().map_err(Error::external)?;
+    let workspace_bytes = workspace_files.iter().map(|file| file.bytes).sum::<u64>();
+    println!(
+        "Workspace: {} files, {workspace_bytes} bytes, persistent at {}",
+        workspace_files.len(),
+        workspace.root().display(),
+    );
     Ok(())
+}
+
+pub fn online_at(root: impl AsRef<Path>) -> Result<()> {
+    let root = root.as_ref();
+    let mut online = BTreeMap::new();
+    if let Ok(discovered) = discover(Duration::from_millis(900)) {
+        for presence in discovered {
+            online.insert(presence.principal, presence);
+        }
+    }
+    let mut store = PeerStore::open(root)?;
+    if store.initialized()
+        && let Ok(address) = store.endpoint()
+        && let Ok(presence) = remote_presence(&mut store, &address)
+    {
+        online.insert(presence.principal, presence);
+    }
+    println!("ONLINE hosts={}", online.len());
+    let now = unix_seconds()?;
+    for presence in online.values() {
+        let state = presence.planned_disconnect.map_or_else(
+            || "online".to_owned(),
+            |at| format!("draining:{}s", at.saturating_sub(now)),
+        );
+        println!(
+            "- {} address={} cpu={} gpu={} state={} world={:?}",
+            short_id(presence.principal),
+            presence.endpoint,
+            presence.cpu_threads,
+            if presence.gpu_available { "yes" } else { "no" },
+            state,
+            presence.objective,
+        );
+    }
+    Ok(())
+}
+
+fn remote_presence(store: &mut PeerStore, address: &str) -> Result<Presence> {
+    let (server, value) = remote_read(store, address, "presence", Value::Null)?;
+    exact_map(
+        &value,
+        &[
+            "version",
+            "principal",
+            "session",
+            "objective",
+            "endpoint",
+            "cpu_threads",
+            "gpu",
+            "disconnect_at",
+        ],
+    )?;
+    if value_field(&value, "version").and_then(Value::as_u64) != Some(1) {
+        return Err(Error::Invalid("unsupported remote presence"));
+    }
+    let principal = Id::from_value(
+        value_field(&value, "principal").ok_or(Error::Invalid("presence has no principal"))?,
+        Some(IdKind::Principal),
+    )
+    .map_err(Error::external)?;
+    if principal != server {
+        return Err(Error::Invalid(
+            "remote presence changed its authenticated identity",
+        ));
+    }
+    let session = Id::from_value(
+        value_field(&value, "session").ok_or(Error::Invalid("presence has no session"))?,
+        Some(IdKind::Object),
+    )
+    .map_err(Error::external)?;
+    let objective = value_field(&value, "objective")
+        .and_then(Value::as_text)
+        .ok_or(Error::Invalid("presence has no objective"))?;
+    let cpu = value_field(&value, "cpu_threads")
+        .and_then(Value::as_u64)
+        .and_then(|value| usize::try_from(value).ok())
+        .ok_or(Error::Invalid("presence has invalid CPU capacity"))?;
+    let gpu = match value_field(&value, "gpu") {
+        Some(Value::Bool(value)) => *value,
+        _ => return Err(Error::Invalid("presence has invalid GPU capacity")),
+    };
+    let disconnect = match value_field(&value, "disconnect_at") {
+        Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .ok_or(Error::Invalid("presence has invalid disconnect time"))?,
+        ),
+        None => return Err(Error::Invalid("presence has no disconnect state")),
+    };
+    Presence::new(principal, session, address, objective, cpu, gpu, disconnect)
+}
+
+pub fn pool_name_at(root: impl AsRef<Path>, name: &str) -> Result<()> {
+    save_name(root, Some(name))?;
+    println!("POOL name={name:?} membership=existing-World");
+    Ok(())
+}
+
+pub fn pool_at(root: impl AsRef<Path>) -> Result<()> {
+    let pool = live_pool(root.as_ref())?;
+    println!(
+        "POOL name={:?} session={} online={}",
+        pool.name().unwrap_or("My devices"),
+        pool.session(),
+        pool.peers().count(),
+    );
+    for peer in pool.peers() {
+        println!(
+            "- {} address={} cpu={} gpu={} state={}",
+            short_id(peer.principal()),
+            peer.endpoint(),
+            if peer.has_cpu() { "yes" } else { "no" },
+            if peer.has_gpu() { "yes" } else { "no" },
+            if peer.is_draining() {
+                "draining"
+            } else {
+                "online"
+            },
+        );
+    }
+    Ok(())
+}
+
+pub fn pool_compute_at(
+    root: impl AsRef<Path>,
+    backend: &str,
+    elements: u32,
+    rounds: u32,
+    seed: u32,
+) -> Result<()> {
+    let root = root.as_ref();
+    let pool = live_pool(root)?;
+    let backend_kind = match backend {
+        "cpu" => PoolBackend::Cpu,
+        "gpu" => PoolBackend::Gpu,
+        _ => return Err(Error::Invalid("pool compute backend must be cpu or gpu")),
+    };
+    let peers = pool.fanout(backend_kind);
+    if peers.is_empty() {
+        return Err(Error::Invalid(
+            "no online non-draining pool host offers that backend",
+        ));
+    }
+    println!("POOL COMPUTE backend={backend} hosts={}", peers.len());
+    let total = peers.len();
+    for (index, peer) in peers.into_iter().enumerate() {
+        println!(
+            "HOST {} address={}",
+            short_id(peer.principal()),
+            peer.endpoint()
+        );
+        if let Err(error) = compute_at_peer(
+            root,
+            peer.endpoint(),
+            Some(peer.principal()),
+            backend,
+            elements,
+            rounds,
+            seed.wrapping_add(index as u32),
+        ) {
+            return Err(Error::External(format!(
+                "pool compute partially completed on {index}/{total} hosts; failed host={}: {error}",
+                short_id(peer.principal())
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub fn pool_storage_at(root: impl AsRef<Path>, input: impl AsRef<Path>) -> Result<()> {
+    let root = root.as_ref();
+    let pool = live_pool(root)?;
+    let peers = pool.storage_peers();
+    if peers.is_empty() {
+        return Err(Error::Invalid(
+            "no online non-draining pool host can store this Thing",
+        ));
+    }
+    let desired = peers.len();
+    let (name, plaintext) = input_name_and_bytes(input.as_ref())?;
+    let mut store = PeerStore::open(root)?;
+    let (id, encoded) = store.seal_blob(&plaintext)?;
+    store.put_blob(id, &encoded)?;
+    for (index, peer) in peers.into_iter().enumerate() {
+        if let Err(error) = put_encoded_at(
+            &mut store,
+            peer.endpoint(),
+            Some(peer.principal()),
+            &name,
+            id,
+            &encoded,
+            plaintext.len(),
+        ) {
+            return Err(Error::External(format!(
+                "pool storage committed {index}/{desired} replicas; failed host={}: {error}",
+                short_id(peer.principal())
+            )));
+        }
+    }
+    println!(
+        "POOL STORAGE content={id} replicas={desired} bytes={} status=committed-on-each-online-host",
+        plaintext.len()
+    );
+    Ok(())
+}
+
+fn live_pool(root: &Path) -> Result<Pool> {
+    let mut store = PeerStore::open(root)?;
+    let run = store.history()?.current().clone();
+    let mut found = discover(Duration::from_millis(900)).unwrap_or_default();
+    if let Ok(address) = store.endpoint()
+        && let Ok(remote) = remote_presence(&mut store, &address)
+        && !found
+            .iter()
+            .any(|presence| presence.principal == remote.principal)
+    {
+        found.push(remote);
+    }
+    let peers = found
+        .into_iter()
+        .filter(|presence| {
+            presence.session == run.session && run.admission.devices().contains(&presence.principal)
+        })
+        .map(|presence| {
+            PoolPeer::from_verified(
+                presence.principal,
+                presence.session,
+                presence.endpoint,
+                presence.cpu_threads != 0,
+                presence.gpu_available,
+                presence.planned_disconnect.is_some(),
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Pool::open(root, run.session, peers)
 }
 
 pub fn access_at(root: impl AsRef<Path>) -> Result<()> {
@@ -312,11 +657,14 @@ pub fn why_at(root: impl AsRef<Path>) -> Result<()> {
     };
     let id = receipt.receipt_id().map_err(Error::external)?;
     let evidence = receipt.body().result();
-    let summary = value_field(evidence, "summary")
-        .filter(|value| **value != Value::Null)
-        .or_else(|| value_field(evidence, "value"))
-        .and_then(|value| successful_call(value).ok())
-        .and_then(action_summary)
+    let summary = action_summary(evidence)
+        .or_else(|| {
+            value_field(evidence, "summary")
+                .filter(|value| **value != Value::Null)
+                .or_else(|| value_field(evidence, "value"))
+                .and_then(|value| successful_call(value).ok())
+                .and_then(action_summary)
+        })
         .unwrap_or_else(|| "A portable Actor completed within its granted authority.".into());
     println!("Why: {summary}");
     println!("Authorized by: {}", short_id(receipt.body().author()));
@@ -326,6 +674,26 @@ pub fn why_at(root: impl AsRef<Path>) -> Result<()> {
 }
 
 fn action_summary(value: &Value) -> Option<String> {
+    if let Some(fields) = value.as_array()
+        && fields.len() == 3
+        && fields[0].as_u64() == Some(1)
+    {
+        return action_summary(&fields[1]);
+    }
+    if let Some(command) = value_field(value, "command").and_then(Value::as_text) {
+        let exit = value_field(value, "exit_code")
+            .and_then(Value::as_u64)
+            .map_or("signal".into(), |code| code.to_string());
+        return Some(format!(
+            "Compatibility command {command:?} completed with exit {exit}."
+        ));
+    }
+    if let (Some(path), Some(kind)) = (
+        value_field(value, "path").and_then(Value::as_text),
+        value_field(value, "kind").and_then(Value::as_text),
+    ) {
+        return Some(format!("Workspace {kind} {path:?} was transferred."));
+    }
     if let (Some(name), Some(status)) = (
         value_field(value, "name").and_then(Value::as_text),
         value_field(value, "status").and_then(Value::as_text),
@@ -360,76 +728,27 @@ pub fn shell_at_with_code(
 /// Open the human prompt after a successful join without repeating admission.
 pub fn shell_attached_at(root: impl AsRef<Path>, initial_address: &str) -> Result<()> {
     let root = root.as_ref().to_path_buf();
-    let mut address = initial_address.to_owned();
-    println!("C9 SHELL {} @ {address} (help, exit)", root.display());
+    let address = initial_address.to_owned();
+    let mut cwd = String::new();
+    println!("C9 REMOTE SHELL {address} (exit to detach, .c9 help for C9 actions)");
+    println!("Compatibility commands run with the contributed host account's authority.");
     loop {
-        print!("c9> ");
+        print!("c9:{}$ ", if cwd.is_empty() { "~" } else { &cwd });
         io::stdout().flush()?;
         let mut line = String::new();
         if io::stdin().read_line(&mut line)? == 0 {
             break;
         }
-        let words = match shell_words(&line) {
-            Ok(words) => words,
-            Err(error) => {
-                eprintln!("ERROR {error}");
-                continue;
-            }
-        };
-        let words = words.iter().map(String::as_str).collect::<Vec<_>>();
-        let result = match words.as_slice() {
-            [] => Ok(()),
-            ["exit" | "quit"] => break,
-            ["help" | "?"] => {
-                println!(
-                    "ls\nls things\ncat NAME\ncp FILE things/\ncp things/NAME OUTPUT\nput FILE\nfetch NAME\nread NAME OUTPUT\nstatus\naccess\nhistory\nwhy\ncpu | gpu | all\nconnect ADDRESS [PAIRING_CODE]\nexit"
-                );
-                Ok(())
-            }
-            ["ls"] | ["ls", "/"] => {
-                writeln!(io::stdout(), "things\ncompute\nworld\nhistory").map_err(Error::from)
-            }
-            ["ls", "things"] => print_things(&PeerStore::open(&root)?),
-            ["ls", "history"] => print_history(&PeerStore::open(&root)?),
-            ["ls", "world"] => {
-                writeln!(io::stdout(), "things\ncompute\nhistory").map_err(Error::from)
-            }
-            ["ls", "compute"] => writeln!(io::stdout(), "cpu\ngpu\nall").map_err(Error::from),
-            ["cat", "world"] => status_at(&root),
-            ["cat", "things"] => print_things(&PeerStore::open(&root)?),
-            ["cat", "compute"] => writeln!(io::stdout(), "cpu\ngpu\nall").map_err(Error::from),
-            ["cat", "history"] => why_at(&root),
-            ["cat", name] => {
-                let store = PeerStore::open(&root)?;
-                let bytes = store.open_blob(resolve_content(&store, name)?)?;
-                io::stdout().write_all(&bytes)?;
-                if !bytes.ends_with(b"\n") {
-                    println!();
-                }
-                Ok(())
-            }
-            ["put", path] => put_at(&root, &address, path),
-            ["cp", path, "things" | "things/"] => put_at(&root, &address, path),
-            ["cp", source, output] if source.starts_with("things/") => {
-                let name = &source["things/".len()..];
-                fetch_at(&root, &address, name).and_then(|_| read_at(&root, name, output))
-            }
-            ["fetch", name] => fetch_at(&root, &address, name),
-            ["read", name, output] => read_at(&root, name, output),
-            ["status"] => status_at(&root),
-            ["access"] => access_at(&root),
-            ["history"] => history_at(&root),
-            ["why"] => why_at(&root),
-            [backend @ ("cpu" | "gpu" | "all")] => {
-                compute_at(&root, &address, backend, 8_192, 8, 7)
-            }
-            ["connect", next] => {
-                join_at_with_code(&root, next, None).map(|_| address = (*next).into())
-            }
-            ["connect", next, code] => {
-                join_at_with_code(&root, next, Some(code)).map(|_| address = (*next).into())
-            }
-            _ => Err(Error::Invalid("invalid shell command; type help")),
+        let command = line.trim_end_matches(['\r', '\n']);
+        if matches!(command.trim(), "exit" | "quit") {
+            break;
+        }
+        let result = if command.trim().is_empty() {
+            Ok(())
+        } else if let Some(command) = command.trim().strip_prefix(".c9") {
+            shell_control(&root, &address, command)
+        } else {
+            exec_remote_command(&root, &address, &mut cwd, command)
         };
         if let Err(error) = result {
             eprintln!("ERROR {error}");
@@ -439,8 +758,101 @@ pub fn shell_attached_at(root: impl AsRef<Path>, initial_address: &str) -> Resul
     Ok(())
 }
 
+fn shell_control(root: &Path, address: &str, command: &str) -> Result<()> {
+    let words = shell_words(command)?;
+    let words = words.iter().map(String::as_str).collect::<Vec<_>>();
+    match words.as_slice() {
+        [] | ["help" | "?"] => {
+            println!(
+                ".c9 status | online | access | history | why\n.c9 cpu | gpu | all\n.c9 put FILE | fetch NAME | read NAME OUTPUT\n.c9 transfer FILE_OR_FOLDER [DESTINATION]"
+            );
+            Ok(())
+        }
+        ["status"] => status_at(root),
+        ["online"] => online_at(root),
+        ["access"] => access_at(root),
+        ["history"] => history_at(root),
+        ["why"] => why_at(root),
+        [backend @ ("cpu" | "gpu" | "all")] => compute_at(root, address, backend, 8_192, 8, 7),
+        ["put", path] => put_at(root, address, path),
+        ["fetch", name] => fetch_at(root, address, name),
+        ["read", name, output] => read_at(root, name, output),
+        ["transfer", source] => transfer_at(root, address, source, None),
+        ["transfer", source, destination] => transfer_at(root, address, source, Some(destination)),
+        _ => Err(Error::Invalid("unknown .c9 action; use `.c9 help`")),
+    }
+}
+
+fn exec_remote_command(root: &Path, address: &str, cwd: &mut String, command: &str) -> Result<()> {
+    let mut store = PeerStore::open(root)?;
+    let (value, _) = remote_effect(
+        &mut store,
+        address,
+        "exec",
+        "compat-exec",
+        Value::Array(vec![
+            Value::from(1_u32),
+            Value::text(cwd.as_str()),
+            Value::text(command),
+        ]),
+    )?;
+    exact_map(
+        &value,
+        &[
+            "cwd",
+            "exit_code",
+            "stdout",
+            "stderr",
+            "timed_out",
+            "output_limited",
+            "disconnect_at",
+        ],
+    )?;
+    *cwd = value_field(&value, "cwd")
+        .and_then(Value::as_text)
+        .ok_or(Error::Invalid("remote command returned no cwd"))?
+        .to_owned();
+    let stdout = value_field(&value, "stdout")
+        .and_then(Value::as_bytes)
+        .ok_or(Error::Invalid("remote command returned invalid stdout"))?;
+    let stderr = value_field(&value, "stderr")
+        .and_then(Value::as_bytes)
+        .ok_or(Error::Invalid("remote command returned invalid stderr"))?;
+    io::stdout().write_all(stdout)?;
+    io::stderr().write_all(stderr)?;
+    if value_field(&value, "timed_out") == Some(&Value::Bool(true)) {
+        eprintln!("c9: remote command exceeded its time limit");
+    }
+    if value_field(&value, "output_limited") == Some(&Value::Bool(true)) {
+        eprintln!("c9: remote command output was truncated");
+    }
+    if let Some(at) = value_field(&value, "disconnect_at").and_then(Value::as_u64) {
+        eprintln!(
+            "WARNING host disconnects in {}s at={at}",
+            at.saturating_sub(unix_seconds()?)
+        );
+    }
+    Ok(())
+}
+
 pub fn put_at(root: impl AsRef<Path>, address: &str, input: impl AsRef<Path>) -> Result<()> {
-    let input = input.as_ref();
+    let (name, plaintext) = input_name_and_bytes(input.as_ref())?;
+    let mut store = PeerStore::open(root)?;
+    let (id, encoded) = store.seal_blob(&plaintext)?;
+    store.put_blob(id, &encoded)?;
+    put_encoded_at(
+        &mut store,
+        address,
+        None,
+        &name,
+        id,
+        &encoded,
+        plaintext.len(),
+    )?;
+    Ok(())
+}
+
+fn input_name_and_bytes(input: &Path) -> Result<(String, Vec<u8>)> {
     let name = input
         .file_name()
         .and_then(|name| name.to_str())
@@ -448,20 +860,30 @@ pub fn put_at(root: impl AsRef<Path>, address: &str, input: impl AsRef<Path>) ->
         .ok_or(Error::Invalid(
             "shared file needs a UTF-8 name of at most 255 bytes",
         ))?;
-    let plaintext = fs::read(input)?;
-    let mut store = PeerStore::open(root)?;
-    let (mut mesh, mut socket, server) = connect(&store, address)?;
-    synchronize(&mut store, &mut mesh, &mut socket, server, None)?;
-    let (id, encoded) = store.seal_blob(&plaintext)?;
+    Ok((name.to_owned(), fs::read(input)?))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn put_encoded_at(
+    store: &mut PeerStore,
+    address: &str,
+    expected: Option<Id>,
+    name: &str,
+    id: Id,
+    encoded: &[u8],
+    plaintext_len: usize,
+) -> Result<()> {
+    let (mut mesh, mut socket, server) = connect_expected(store, address, expected)?;
+    synchronize(store, &mut mesh, &mut socket, server, None)?;
     let capability = SpawnCapability::Write { content: id };
-    let image = adapter_image(&store, "put-content", &capability, "put")?;
+    let image = adapter_image(store, "put-content", &capability, "put")?;
     let arguments = Value::Map(vec![
         (Value::text("content"), id.value()),
         (Value::text("name"), Value::text(name)),
-        (Value::text("ciphertext"), Value::Bytes(encoded.clone())),
+        (Value::text("ciphertext"), Value::Bytes(encoded.to_vec())),
     ]);
     let spawned = spawn_remote(
-        &mut store,
+        store,
         &mut mesh,
         &mut socket,
         server,
@@ -493,15 +915,147 @@ pub fn put_at(root: impl AsRef<Path>, address: &str, input: impl AsRef<Path>) ->
     if remote_id != id {
         return Err(Error::Invalid("storage result changed its ContentID"));
     }
-    store.put_blob(id, &encoded)?;
     println!(
         "STORED name={name:?} content={id} bytes={} status={} receipt={} state={}",
-        plaintext.len(),
+        plaintext_len,
         status,
         spawned.receipt,
         state_id(store.history()?.current())?,
     );
     Ok(())
+}
+
+pub fn transfer_at(
+    root: impl AsRef<Path>,
+    address: &str,
+    source: impl AsRef<Path>,
+    destination: Option<&str>,
+) -> Result<()> {
+    let source = source.as_ref();
+    let default = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or(Error::Invalid("transfer source needs a UTF-8 file name"))?;
+    let destination = PathBuf::from(destination.unwrap_or(default));
+    if destination.is_absolute()
+        || destination.as_os_str().is_empty()
+        || destination
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Err(Error::Invalid(
+            "transfer destination must stay inside the remote workspace",
+        ));
+    }
+    let mut entries = Vec::new();
+    let mut total_bytes = 0_u64;
+    collect_transfer(source, &destination, &mut entries, &mut total_bytes)?;
+    let mut store = PeerStore::open(root)?;
+    let mut files = 0_usize;
+    let mut bytes = 0_u64;
+    for entry in entries {
+        let (remote, kind, content) = match entry {
+            TransferEntry::Directory(remote) => (remote, "directory", Value::Null),
+            TransferEntry::File(remote, content) => {
+                files += 1;
+                bytes = bytes.saturating_add(content.len() as u64);
+                (remote, "file", Value::Bytes(content))
+            }
+        };
+        let remote = portable_path(&remote)?;
+        remote_effect(
+            &mut store,
+            address,
+            "file.put",
+            "compat-file",
+            Value::Array(vec![
+                Value::from(1_u32),
+                Value::text(remote),
+                Value::text(kind),
+                content,
+            ]),
+        )?;
+    }
+    println!(
+        "TRANSFERRED source={} destination={} files={files} bytes={bytes} persistent=true",
+        source.display(),
+        destination.display(),
+    );
+    Ok(())
+}
+
+enum TransferEntry {
+    Directory(PathBuf),
+    File(PathBuf, Vec<u8>),
+}
+
+fn collect_transfer(
+    local: &Path,
+    remote: &Path,
+    entries: &mut Vec<TransferEntry>,
+    total_bytes: &mut u64,
+) -> Result<()> {
+    if entries.len() >= 900 {
+        return Err(Error::Invalid(
+            "one transfer may contain at most 900 files and directories",
+        ));
+    }
+    let metadata = fs::symlink_metadata(local)?;
+    if metadata.file_type().is_symlink() {
+        return Err(Error::Invalid(
+            "folder transfer does not follow symbolic links",
+        ));
+    }
+    if metadata.is_file() {
+        if metadata.len() > 4 * 1024 * 1024 {
+            return Err(Error::Invalid(
+                "a transferred file exceeds the 4 MiB compatibility limit",
+            ));
+        }
+        let content = fs::read(local)?;
+        if content.len() as u64 != metadata.len() || content.len() > 4 * 1024 * 1024 {
+            return Err(Error::Invalid("transfer source changed while it was read"));
+        }
+        *total_bytes = total_bytes.saturating_add(content.len() as u64);
+        if *total_bytes > 64 * 1024 * 1024 {
+            return Err(Error::Invalid("one transfer may contain at most 64 MiB"));
+        }
+        entries.push(TransferEntry::File(remote.to_owned(), content));
+        return Ok(());
+    }
+    if !metadata.is_dir() {
+        return Err(Error::Invalid(
+            "transfer supports regular files and folders",
+        ));
+    }
+    entries.push(TransferEntry::Directory(remote.to_owned()));
+    let mut children = fs::read_dir(local)?.collect::<std::result::Result<Vec<_>, _>>()?;
+    children.sort_by_key(std::fs::DirEntry::file_name);
+    for child in children {
+        collect_transfer(
+            &child.path(),
+            &remote.join(child.file_name()),
+            entries,
+            total_bytes,
+        )?;
+    }
+    Ok(())
+}
+
+fn portable_path(path: &Path) -> Result<String> {
+    let parts = path
+        .components()
+        .map(|component| match component {
+            std::path::Component::Normal(part) => part
+                .to_str()
+                .filter(|part| !part.is_empty())
+                .ok_or(Error::Invalid("transfer path is not UTF-8")),
+            _ => Err(Error::Invalid("transfer path is not relative")),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    (!parts.is_empty())
+        .then(|| parts.join("/"))
+        .ok_or(Error::Invalid("transfer path is empty"))
 }
 
 pub fn fetch_at(root: impl AsRef<Path>, address: &str, content: &str) -> Result<()> {
@@ -557,9 +1111,30 @@ pub fn compute_at(
     rounds: u32,
     seed: u32,
 ) -> Result<()> {
+    compute_at_peer(
+        root.as_ref(),
+        address,
+        None,
+        backend,
+        elements,
+        rounds,
+        seed,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_at_peer(
+    root: &Path,
+    address: &str,
+    expected: Option<Id>,
+    backend: &str,
+    elements: u32,
+    rounds: u32,
+    seed: u32,
+) -> Result<()> {
     crate::compute::validate(backend, elements, rounds)?;
     let mut store = PeerStore::open(root)?;
-    let (mut mesh, mut socket, server) = connect(&store, address)?;
+    let (mut mesh, mut socket, server) = connect_expected(&store, address, expected)?;
     synchronize(&mut store, &mut mesh, &mut socket, server, None)?;
     let capability = SpawnCapability::Compute {
         backend: backend.into(),
@@ -682,6 +1257,22 @@ pub fn publish_lan_at(port: u16, seconds: u64) -> Result<()> {
     Ok(())
 }
 
+pub fn publish_at(port: u16, seconds: u64, selected_relay: Option<&str>) -> Result<()> {
+    let selected = selected_relay.map(str::to_owned).or_else(|| {
+        std::env::var("C9_RELAY")
+            .ok()
+            .filter(|value| !value.is_empty())
+    });
+    match selected {
+        Some(address) => reverse_relay::publish(port, &address, seconds),
+        None => publish_lan_at(port, seconds),
+    }
+}
+
+pub fn relay_at(address: &str) -> Result<()> {
+    reverse_relay::serve(address)
+}
+
 fn relay(mut incoming: TcpStream, mut outgoing: TcpStream) -> io::Result<()> {
     let mut incoming_read = incoming.try_clone()?;
     let mut outgoing_write = outgoing.try_clone()?;
@@ -723,6 +1314,79 @@ fn adapter_image(
     image
         .sign(store.identity(), image_contract_id()?, [])
         .map_err(Error::external)
+}
+
+fn remote_read(
+    store: &mut PeerStore,
+    address: &str,
+    verb: &str,
+    arguments: Value,
+) -> Result<(Id, Value)> {
+    let (mut mesh, mut socket, server) = connect(store, address)?;
+    synchronize(store, &mut mesh, &mut socket, server, None)?;
+    let call = Call::new(
+        CallId::random(),
+        world_ref(store.history()?.current().session)?,
+        verb,
+        arguments,
+        Vec::new(),
+        None,
+    )
+    .map_err(Error::external)?;
+    let result = request(&mut mesh, &mut socket, call)?;
+    Ok((server, outcome(&result)?.clone()))
+}
+
+fn remote_effect(
+    store: &mut PeerStore,
+    address: &str,
+    verb: &str,
+    contract: &str,
+    arguments: Value,
+) -> Result<(Value, Id)> {
+    let (mut mesh, mut socket, server) = connect(store, address)?;
+    synchronize(store, &mut mesh, &mut socket, server, None)?;
+    let proposed = Call::new(
+        CallId::random(),
+        world_ref(store.history()?.current().session)?,
+        verb,
+        arguments,
+        Vec::new(),
+        None,
+    )
+    .map_err(Error::external)?;
+    let call = store.prepare_spawn(proposed)?;
+    let result = match request(&mut mesh, &mut socket, call.clone()) {
+        Ok(result) => result,
+        Err(error)
+            if error.to_string().contains("approval pending")
+                || error.to_string().contains("host is draining") =>
+        {
+            store.finish_spawn()?;
+            return Err(error);
+        }
+        Err(error) => return Err(error),
+    };
+    let fields = array(outcome(&result)?, 4, "malformed compatibility result")?;
+    if fields[0].as_u64() != Some(1) {
+        return Err(Error::Invalid("unsupported compatibility result"));
+    }
+    let receipt = result.receipt.as_ref().ok_or(Error::Invalid(
+        "consequential operation returned no Receipt",
+    ))?;
+    verify_receipt(
+        receipt,
+        server,
+        service_contract(contract)?,
+        &call,
+        &fields[2],
+    )?;
+    accept_run(store, WorldRun::decode(&fields[3])?, receipt)?;
+    store.finish_spawn()?;
+    Ok((
+        fields[1].clone(),
+        receipt.receipt_id().map_err(Error::external)?,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1243,6 +1907,8 @@ fn serve_peer(
     store: &mut PeerStore,
     host: &mut SpawnHost,
     pairing: &mut Option<PairingWindow>,
+    control: &HostControl,
+    drain: &Arc<AtomicU64>,
     stream: TcpStream,
 ) -> Result<()> {
     let (mut mesh, mut socket, peer) = accept(store, stream)?;
@@ -1268,13 +1934,17 @@ fn serve_peer(
             return Err(Error::Invalid("World endpoint accepts only typed Calls"));
         };
         let call_id = call.call_id;
-        let response = match dispatch(store, host, pairing, peer, &call) {
+        let response = match dispatch(store, host, pairing, control, drain, peer, &call) {
             Ok(response) => response,
             Err(error) => error_result(store, call_id, error)?,
         };
         socket
             .send(&mut mesh, CHANNEL, Message::Result(response))
             .map_err(Error::external)?;
+        let disconnect_at = drain.load(Ordering::Acquire);
+        if disconnect_at != 0 && unix_seconds()? >= disconnect_at {
+            return Ok(());
+        }
     }
 }
 
@@ -1282,19 +1952,393 @@ fn dispatch(
     store: &mut PeerStore,
     host: &mut SpawnHost,
     pairing: &mut Option<PairingWindow>,
+    control: &HostControl,
+    drain: &Arc<AtomicU64>,
     peer: Id,
     call: &Call,
 ) -> Result<ResultMessage> {
+    let disconnect_at = drain.load(Ordering::Acquire);
+    if disconnect_at != 0 && call.verb == "spawn" {
+        return Err(Error::External(format!(
+            "host is draining and disconnects in {}s",
+            disconnect_at.saturating_sub(unix_seconds()?)
+        )));
+    }
     match call.verb.as_str() {
-        "join" => admit_or_sync(store, pairing, peer, call),
+        "join" => admit_or_sync(store, pairing, control, peer, call),
         "spawn" => submit_spawn(store, host, peer, call),
+        "presence" => presence_result(store, drain, peer, call),
+        "exec" => submit_exec(store, control, drain, peer, call),
+        "file.put" => submit_file(store, control, peer, call),
         _ => Err(Error::Invalid("unsupported World verb")),
     }
+}
+
+fn presence_result(
+    store: &PeerStore,
+    drain: &AtomicU64,
+    peer: Id,
+    call: &Call,
+) -> Result<ResultMessage> {
+    validate_member_call(store, peer, call, "presence")?;
+    if call.arguments != Value::Null {
+        return Err(Error::Invalid("presence takes no arguments"));
+    }
+    let run = store.history()?.current();
+    let draining_at = drain.load(Ordering::Acquire);
+    let value = value_map([
+        ("version", Value::from(1_u32)),
+        ("principal", store.identity().id().value()),
+        ("session", run.session.value()),
+        ("objective", Value::text(&run.objective)),
+        (
+            "endpoint",
+            store.endpoint().map_or(Value::Null, Value::text),
+        ),
+        ("cpu_threads", Value::from(compute::cpu_threads() as u64)),
+        ("gpu", Value::from(compute::gpu_available())),
+        (
+            "disconnect_at",
+            (draining_at != 0)
+                .then_some(draining_at)
+                .map_or(Value::Null, Value::from),
+        ),
+    ]);
+    result_message(
+        store,
+        call.call_id,
+        ResultOutcome::Ok(value),
+        Vec::new(),
+        None,
+        CommitState::NotCommitted,
+    )
+}
+
+fn submit_exec(
+    store: &mut PeerStore,
+    control: &HostControl,
+    drain: &AtomicU64,
+    peer: Id,
+    call: &Call,
+) -> Result<ResultMessage> {
+    validate_compat_call(store, control, peer, call, "exec")?;
+    let fields = array(&call.arguments, 3, "malformed compatibility command")?;
+    if fields[0].as_u64() != Some(1) {
+        return Err(Error::Invalid("unsupported compatibility command"));
+    }
+    let cwd = fields[1]
+        .as_text()
+        .ok_or(Error::Invalid("compatibility cwd must be text"))?;
+    let command = fields[2]
+        .as_text()
+        .ok_or(Error::Invalid("compatibility command must be text"))?;
+    let mut workspace = CompatWorkspace::open(store.root()).map_err(Error::external)?;
+    if !cwd.is_empty() {
+        workspace.change_dir(cwd).map_err(Error::external)?;
+    }
+    workspace.validate_run(command).map_err(Error::external)?;
+    if let Some(replayed) = begin_effect(store, call, "compat-exec")? {
+        return Ok(replayed);
+    }
+    let executed = workspace.run(command).map_err(effect_failed)?;
+    let cwd = executed
+        .cwd
+        .to_str()
+        .ok_or(Error::Invalid("compatibility cwd is not UTF-8"))?;
+    let exit_code = executed
+        .exit_code
+        .and_then(|code| u64::try_from(code).ok())
+        .map_or(Value::Null, Value::from);
+    let evidence = value_map([
+        ("command", Value::text(command)),
+        ("cwd", Value::text(cwd)),
+        ("exit_code", exit_code.clone()),
+        ("stdout", bytes_id("stdout", &executed.stdout)?.value()),
+        ("stderr", bytes_id("stderr", &executed.stderr)?.value()),
+        ("timed_out", Value::from(executed.timed_out)),
+        (
+            "output_limited",
+            Value::from(executed.output_limit_exceeded),
+        ),
+    ]);
+    let output = value_map([
+        ("cwd", Value::text(cwd)),
+        ("exit_code", exit_code),
+        ("stdout", Value::Bytes(executed.stdout)),
+        ("stderr", Value::Bytes(executed.stderr)),
+        ("timed_out", Value::from(executed.timed_out)),
+        (
+            "output_limited",
+            Value::from(executed.output_limit_exceeded),
+        ),
+        (
+            "disconnect_at",
+            match drain.load(Ordering::Acquire) {
+                0 => Value::Null,
+                at => Value::from(at),
+            },
+        ),
+    ]);
+    finish_effect(store, call, "compat-exec", output, evidence)
+}
+
+fn submit_file(
+    store: &mut PeerStore,
+    control: &HostControl,
+    peer: Id,
+    call: &Call,
+) -> Result<ResultMessage> {
+    validate_compat_call(store, control, peer, call, "file.put")?;
+    let fields = array(&call.arguments, 4, "malformed compatibility file")?;
+    if fields[0].as_u64() != Some(1) {
+        return Err(Error::Invalid("unsupported compatibility file"));
+    }
+    let path = fields[1]
+        .as_text()
+        .ok_or(Error::Invalid("compatibility file path must be text"))?;
+    let kind = fields[2]
+        .as_text()
+        .ok_or(Error::Invalid("compatibility file kind must be text"))?;
+    let workspace = CompatWorkspace::open(store.root()).map_err(Error::external)?;
+    let bytes = match kind {
+        "directory" if fields[3] == Value::Null => {
+            workspace
+                .validate_create_dir(path)
+                .map_err(Error::external)?;
+            &[][..]
+        }
+        "file" => {
+            let bytes = fields[3]
+                .as_bytes()
+                .ok_or(Error::Invalid("compatibility file content must be bytes"))?;
+            workspace
+                .validate_write(path, bytes.len())
+                .map_err(Error::external)?;
+            bytes
+        }
+        _ => return Err(Error::Invalid("invalid compatibility file kind")),
+    };
+    if let Some(replayed) = begin_effect(store, call, "compat-file")? {
+        return Ok(replayed);
+    }
+    match kind {
+        "directory" if fields[3] == Value::Null => {
+            workspace.create_dir(path).map_err(effect_failed)?;
+        }
+        "file" => {
+            workspace.write(path, bytes).map_err(effect_failed)?;
+        }
+        _ => unreachable!("compatibility file kind was validated"),
+    }
+    let evidence = value_map([
+        ("path", Value::text(path)),
+        ("kind", Value::text(kind)),
+        ("bytes", Value::from(bytes.len() as u64)),
+        ("content", bytes_id("workspace-file", bytes)?.value()),
+    ]);
+    let output = value_map([
+        ("path", Value::text(path)),
+        ("kind", Value::text(kind)),
+        ("bytes", Value::from(bytes.len() as u64)),
+    ]);
+    finish_effect(store, call, "compat-file", output, evidence)
+}
+
+fn validate_member_call(store: &PeerStore, peer: Id, call: &Call, verb: &str) -> Result<()> {
+    let run = store.history()?.current();
+    if call.verb != verb
+        || call.handle != world_ref(run.session)?
+        || !call.attached.is_empty()
+        || call.deadline_millis.is_some()
+        || run.lifecycle != Lifecycle::Active
+        || !run.admission.devices().contains(&peer)
+    {
+        return Err(Error::Invalid(
+            "World Handle does not authorize this operation",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_compat_call(
+    store: &PeerStore,
+    control: &HostControl,
+    peer: Id,
+    call: &Call,
+    verb: &str,
+) -> Result<()> {
+    validate_member_call(store, peer, call, verb)?;
+    let principal = peer.to_string();
+    if !control.is_allowed(&principal)? {
+        let prefix = &principal.strip_prefix("principal:").unwrap_or(&principal)[..12];
+        if control.request_access(&principal)? {
+            println!(
+                "ACCESS REQUEST device={} action=compatibility-shell approve_with=`c9 host approve {prefix}`",
+                short_id(peer),
+            );
+        }
+        return Err(Error::External(format!(
+            "compatibility access pending; owner must run `c9 host approve {prefix}`",
+        )));
+    }
+    Ok(())
+}
+
+fn begin_effect(
+    store: &mut PeerStore,
+    call: &Call,
+    contract: &str,
+) -> Result<Option<ResultMessage>> {
+    let receipt = store
+        .history()?
+        .current()
+        .activity
+        .iter()
+        .find(|receipt| {
+            receipt.body().payload().as_array().is_some_and(|fields| {
+                fields.len() == 3 && fields[1].as_bytes() == Some(call.call_id.as_bytes())
+            })
+        })
+        .cloned();
+    match store.replay_state(call.call_id)? {
+        ReplayState::Absent => {
+            if receipt.is_some() {
+                return Err(Error::Invalid("compatibility Receipt has no replay record"));
+            }
+            if !store.history()?.can_append() {
+                return Err(Error::Invalid(
+                    "World history has no room for this operation",
+                ));
+            }
+            store.prepare_replay(call.call_id)?;
+            Ok(None)
+        }
+        ReplayState::Prepared => Err(Error::CommitAmbiguous(
+            "compatibility operation may have happened; retry cannot safely execute it again"
+                .to_owned(),
+        )),
+        ReplayState::Complete { bytes, id } => {
+            let cached = canonical::decode(&bytes).map_err(Error::external)?;
+            let fields = array(&cached, 3, "malformed compatibility replay")?;
+            if fields[0].as_u64() != Some(1) {
+                return Err(Error::Invalid("unsupported compatibility replay"));
+            }
+            let evidence = Value::Array(vec![Value::from(1_u32), fields[2].clone(), id.value()]);
+            if let Some(receipt) = receipt {
+                verify_receipt(
+                    &receipt,
+                    store.identity().id(),
+                    service_contract(contract)?,
+                    call,
+                    &evidence,
+                )?;
+                let value = Value::Array(vec![
+                    Value::from(1_u32),
+                    fields[1].clone(),
+                    evidence,
+                    store.history()?.current().signed_state()?,
+                ]);
+                return result_message(
+                    store,
+                    call.call_id,
+                    ResultOutcome::Ok(value),
+                    Vec::new(),
+                    Some(receipt),
+                    CommitState::Committed,
+                )
+                .map(Some);
+            }
+            commit_cached_effect(store, call, contract, fields[1].clone(), evidence)
+                .map(Some)
+                .map_err(effect_failed)
+        }
+    }
+}
+
+fn finish_effect(
+    store: &mut PeerStore,
+    call: &Call,
+    contract: &str,
+    output: Value,
+    action_evidence: Value,
+) -> Result<ResultMessage> {
+    let cached = Value::Array(vec![
+        Value::from(1_u32),
+        output.clone(),
+        action_evidence.clone(),
+    ]);
+    let replay = store
+        .save_replay(
+            call.call_id,
+            &canonical::encode(&cached).map_err(Error::external)?,
+        )
+        .map_err(effect_failed)?;
+    let evidence = Value::Array(vec![Value::from(1_u32), action_evidence, replay.value()]);
+    commit_cached_effect(store, call, contract, output, evidence).map_err(effect_failed)
+}
+
+fn commit_cached_effect(
+    store: &mut PeerStore,
+    call: &Call,
+    contract: &str,
+    output: Value,
+    evidence: Value,
+) -> Result<ResultMessage> {
+    if !store.history()?.can_append() {
+        return Err(Error::Invalid(
+            "World history has no room for this operation",
+        ));
+    }
+    let receipt = make_receipt(
+        store.identity(),
+        service_contract(contract)?,
+        store.history()?.current(),
+        call,
+        evidence.clone(),
+    )?;
+    let mut history = store.history()?.clone();
+    let next = history
+        .current()
+        .record_receipt(store.identity(), receipt.clone())?;
+    history.push(next)?;
+    let value = Value::Array(vec![
+        Value::from(1_u32),
+        output,
+        evidence,
+        history.current().signed_state()?,
+    ]);
+    let response = result_message(
+        store,
+        call.call_id,
+        ResultOutcome::Ok(value),
+        Vec::new(),
+        Some(receipt),
+        CommitState::Committed,
+    )?;
+    store.commit_extension(history)?;
+    Ok(response)
+}
+
+fn effect_failed(error: impl std::fmt::Display) -> Error {
+    Error::CommitAmbiguous(format!(
+        "compatibility operation may have happened; exact retry required: {error}"
+    ))
+}
+
+fn bytes_id(label: &str, bytes: &[u8]) -> Result<Id> {
+    Id::derive(
+        IdKind::Content,
+        "c9-world-compat-bytes",
+        1,
+        &Value::Array(vec![Value::text(label), Value::Bytes(bytes.to_vec())]),
+    )
+    .map_err(Error::external)
 }
 
 fn admit_or_sync(
     store: &mut PeerStore,
     pairing: &mut Option<PairingWindow>,
+    control: &HostControl,
     peer: Id,
     call: &Call,
 ) -> Result<ResultMessage> {
@@ -1336,19 +2380,36 @@ fn admit_or_sync(
         if !store.history()?.can_append() {
             return Err(Error::Invalid("World history has no room for admission"));
         }
-        let code = fields[3].as_text().ok_or(Error::Invalid(
-            "approval required: supply the one-time pairing code",
-        ))?;
-        let approved = pairing.as_mut().is_some_and(|window| window.consume(code));
-        if !approved {
-            if pairing.as_ref().is_some_and(|window| !window.is_open()) {
+        let principal = peer.to_string();
+        let approved = match fields[3].as_text() {
+            Some(code) => {
+                let accepted = pairing.as_mut().is_some_and(|window| window.consume(code));
+                if !accepted {
+                    if pairing.as_ref().is_some_and(|window| !window.is_open()) {
+                        *pairing = None;
+                    }
+                    return Err(Error::Invalid(
+                        "pairing code rejected or pairing window closed",
+                    ));
+                }
                 *pairing = None;
+                control.allow(&principal)?;
+                true
             }
-            return Err(Error::Invalid(
-                "pairing code rejected or pairing window closed",
-            ));
+            None => control.is_allowed(&principal)?,
+        };
+        if !approved {
+            let prefix = &principal.strip_prefix("principal:").unwrap_or(&principal)[..12];
+            if control.request_access(&principal)? {
+                println!(
+                    "JOIN REQUEST device={} approve_with=`c9 host approve {prefix}`",
+                    short_id(peer),
+                );
+            }
+            return Err(Error::External(format!(
+                "approval required; approval pending; owner must run `c9 host approve {prefix}`",
+            )));
         }
-        *pairing = None;
         let mut next = current.clone();
         next.epoch = next
             .epoch
@@ -1876,6 +2937,20 @@ fn connect(store: &PeerStore, address: &str) -> Result<(MeshNode, TcpLink, Id)> 
     Ok((mesh, socket, peer))
 }
 
+fn connect_expected(
+    store: &PeerStore,
+    address: &str,
+    expected: Option<Id>,
+) -> Result<(MeshNode, TcpLink, Id)> {
+    let connected = connect(store, address)?;
+    if expected.is_some_and(|expected| expected != connected.2) {
+        return Err(Error::Invalid(
+            "pool endpoint authenticated as a different host",
+        ));
+    }
+    Ok(connected)
+}
+
 fn accept(store: &PeerStore, mut stream: TcpStream) -> Result<(MeshNode, TcpLink, Id)> {
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
@@ -2128,19 +3203,7 @@ fn resolve_content(store: &PeerStore, name_or_id: &str) -> Result<Id> {
     things(store)?
         .get(name_or_id)
         .copied()
-        .ok_or(Error::Invalid("unknown Thing; use `ls things`"))
-}
-
-fn print_things(store: &PeerStore) -> Result<()> {
-    let things = things(store)?;
-    if things.is_empty() {
-        println!("No Things yet. Add one with: put FILE");
-    } else {
-        for (name, _) in things {
-            println!("{name}");
-        }
-    }
-    Ok(())
+        .ok_or(Error::Invalid("unknown Thing; use `c9 status`"))
 }
 
 fn print_history(store: &PeerStore) -> Result<()> {

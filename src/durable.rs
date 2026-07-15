@@ -154,6 +154,12 @@ pub(crate) struct PeerStore {
     history: Option<WorldHistory>,
 }
 
+pub(crate) enum ReplayState {
+    Absent,
+    Prepared,
+    Complete { bytes: Vec<u8>, id: Id },
+}
+
 impl PeerStore {
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
         let root = root.as_ref().to_owned();
@@ -211,6 +217,10 @@ impl PeerStore {
 
     pub fn identity(&self) -> &Identity {
         &self.identity
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
     }
 
     pub fn mesh_identity(&self) -> Result<Identity> {
@@ -481,6 +491,36 @@ impl PeerStore {
             || path.with_extension("intent").exists()
     }
 
+    pub fn replay_state(&self, call: CallId) -> Result<ReplayState> {
+        let path = self.root.join(REPLAYS).join(call_name(call));
+        let next = log_sidecar(&path, ".next");
+        let encoded = if path.exists() {
+            Some(fs::read(&path)?)
+        } else if next.exists() {
+            Some(fs::read(&next)?)
+        } else {
+            None
+        };
+        if let Some(encoded) = encoded {
+            let blob = CiphertextBlob::decode(&encoded).map_err(Error::external)?;
+            let bytes = open_private_payload(
+                &blob,
+                &PrivateRecordKey::from_bytes(self.world_key()?),
+                &replay_context(self.history()?.current().session, call),
+            )
+            .map_err(Error::external)?;
+            return Ok(ReplayState::Complete {
+                id: replay_id(&bytes)?,
+                bytes,
+            });
+        }
+        if path.with_extension("intent").exists() {
+            Ok(ReplayState::Prepared)
+        } else {
+            Ok(ReplayState::Absent)
+        }
+    }
+
     pub fn open_replay(&self, call: CallId, expected: Id) -> Result<Vec<u8>> {
         let path = self.root.join(REPLAYS).join(call_name(call));
         let next = log_sidecar(&path, ".next");
@@ -741,7 +781,7 @@ fn log_sidecar(path: &Path, suffix: &str) -> PathBuf {
 
 fn sync_parent(path: &Path) -> Result<()> {
     #[cfg(unix)]
-    std::fs::File::open(path.parent().ok_or(Error::Invalid("log has no parent")))?.sync_all()?;
+    std::fs::File::open(path.parent().ok_or(Error::Invalid("log has no parent"))?)?.sync_all()?;
     #[cfg(not(unix))]
     let _ = path;
     Ok(())

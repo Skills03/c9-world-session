@@ -18,10 +18,7 @@ fn one_shell_runs_multiple_scoped_commands() {
     ));
     let alice = root.join("alice");
     let bob = root.join("bob");
-    let note = root.join("note.txt");
-    let restored = root.join("restored.txt");
     fs::create_dir_all(&root).unwrap();
-    fs::write(&note, b"one useful Thing\n").unwrap();
 
     let mut server = Command::new(executable)
         .args([
@@ -49,11 +46,11 @@ fn one_shell_runs_multiple_scoped_commands() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let commands = format!(
-        "ls\ncp {} things/\nls things\ncat note.txt\nwhy\ncp things/note.txt {}\nconnect {address}\ncpu\nstatus\ncat world\nexit\n",
-        note.display(),
-        restored.display()
-    );
+    #[cfg(unix)]
+    let commands =
+        "pwd\nmkdir -p demo\ncd demo\nprintf 'persisted\\n' > note.txt\ncat note.txt\nexit\n";
+    #[cfg(windows)]
+    let commands = "pwd\nNew-Item -ItemType Directory -Force demo | Out-Null\ncd demo\nSet-Content note.txt persisted\nGet-Content note.txt\nexit\n";
     shell
         .stdin
         .take()
@@ -70,16 +67,11 @@ fn one_shell_runs_multiple_scoped_commands() {
         String::from_utf8_lossy(&output.stderr),
     );
     let output = String::from_utf8(output.stdout).unwrap();
-    assert!(output.contains("C9 SHELL"));
-    assert!(output.contains("things\ncompute\nworld\nhistory"));
-    assert!(output.contains("note.txt"));
-    assert!(output.contains("one useful Thing"));
-    assert!(output.contains("Why: Thing \"note.txt\" was stored."));
-    assert_eq!(output.matches("JOINED peer=").count(), 2);
-    assert!(output.matches("World: persistent shell test").count() >= 2);
-    assert!(output.contains("COMPUTED lease=exclusive backend=cpu"));
+    assert!(output.contains("C9 REMOTE SHELL"));
+    assert!(output.contains("host account's authority"));
+    assert!(output.contains("persisted"));
     assert!(output.ends_with("DETACHED\n"));
-    assert_eq!(fs::read(restored).unwrap(), b"one useful Thing\n");
+    assert!(alice.join("workspace/demo/note.txt").is_file());
 
     fs::remove_dir_all(root).unwrap();
 }
