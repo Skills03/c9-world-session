@@ -28,6 +28,7 @@ const LOG: &str = "world.log";
 const BLOBS: &str = "storage";
 const REPLAYS: &str = "replays";
 const SPAWN_OUTBOX: &str = "spawn.pending";
+const ENDPOINT: &str = "endpoint";
 const MAX_HISTORY: usize = 1_024;
 const MAX_FRAME: usize = 16 * 1024 * 1024;
 const FRAME_RESERVE: usize = 64 * 1024;
@@ -218,6 +219,26 @@ impl PeerStore {
 
     pub fn initialized(&self) -> bool {
         self.history.is_some()
+    }
+
+    pub fn remember_endpoint(&self, endpoint: &str) -> Result<()> {
+        if endpoint.is_empty() || endpoint.len() > 512 || endpoint.contains(['\r', '\n']) {
+            return Err(Error::Invalid("invalid peer endpoint"));
+        }
+        write_atomic(&self.root.join(ENDPOINT), endpoint.as_bytes())
+    }
+
+    pub fn endpoint(&self) -> Result<String> {
+        String::from_utf8(fs::read(self.root.join(ENDPOINT))?)
+            .map_err(|_| Error::Invalid("stored peer endpoint is not UTF-8"))
+    }
+
+    pub fn forget_endpoint(&self) -> Result<()> {
+        match fs::remove_file(self.root.join(ENDPOINT)) {
+            Ok(()) => sync_parent(&self.root.join(ENDPOINT)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     pub fn history(&self) -> Result<&WorldHistory> {

@@ -21,6 +21,7 @@ pub use place::{InteractionLease, PlaceHandoff};
 pub use residue::ResidueReport;
 pub use session::{Admission, Lifecycle, Reconciler, WorldRun};
 pub use shell::{
-    actor_at, actor_new_at, compute_at, fetch_at, join_at_with_code, put_at, read_at,
-    serve_at_with_pairing, shell_at_with_code, status_at, status_ids_at, why_at,
+    access_at, actor_at, actor_new_at, compute_at, endpoint_at, fetch_at, history_at, host_at,
+    join_at_with_code, join_at_with_invite, leave_at, publish_lan_at, put_at, read_at,
+    serve_at_with_pairing, shell_at_with_code, shell_attached_at, status_at, status_ids_at, why_at,
 };

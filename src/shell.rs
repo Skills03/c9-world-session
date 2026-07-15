@@ -4,8 +4,9 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, Read, Write},
-    net::{TcpListener, TcpStream},
+    net::{SocketAddr, TcpListener, TcpStream, UdpSocket},
     path::Path,
+    thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -45,6 +46,15 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const SERVER_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const RESULT_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
+/// Create or resume this device's contribution to the World. Owners open one
+/// short-lived invite; admitted members simply serve their signed replica.
+pub fn host_at(root: impl AsRef<Path>, address: &str, objective: &str) -> Result<()> {
+    let store = PeerStore::open(root.as_ref())?;
+    let pairing = !store.initialized() || store.identity().id() == store.history()?.current().owner;
+    drop(store);
+    serve_at_with_pairing(root, address, Some(objective), false, pairing)
+}
+
 /// Serve a durable peer, optionally opening one owner-authorized pairing window.
 pub fn serve_at_with_pairing(
     root: impl AsRef<Path>,
@@ -75,6 +85,13 @@ pub fn serve_at_with_pairing(
         (None, None)
     };
     let listener = TcpListener::bind(address)?;
+    let local = listener.local_addr()?;
+    let local_endpoint = if local.ip().is_unspecified() {
+        format!("127.0.0.1:{}", local.port())
+    } else {
+        local.to_string()
+    };
+    store.remember_endpoint(&local_endpoint)?;
     println!(
         "READY address={} peer={} session={} state={} epoch={}",
         listener.local_addr()?,
@@ -84,7 +101,11 @@ pub fn serve_at_with_pairing(
         store.history()?.current().epoch,
     );
     if let Some(code) = pairing_code {
-        println!("PAIR code={code} one_time=true expires_in={PAIRING_TTL_SECONDS}s");
+        let invitation = invite(advertised_address(local), store.identity().id(), &code);
+        println!(
+            "PAIR code={code} invite={invitation} one_time=true expires_in={PAIRING_TTL_SECONDS}s"
+        );
+        eprintln!("JOIN c9 join {invitation}");
     }
     for stream in listener.incoming() {
         match stream
@@ -105,9 +126,30 @@ pub fn join_at_with_code(
     address: &str,
     pairing_code: Option<&str>,
 ) -> Result<()> {
+    join_at(root, address, pairing_code, None)
+}
+
+/// Join through a self-contained, one-use invite bound to the expected host.
+/// Returns the remembered endpoint for later `c9 shell`, `run`, and storage calls.
+pub fn join_at_with_invite(root: impl AsRef<Path>, invitation: &str) -> Result<String> {
+    let (address, expected, code) = parse_invite(invitation)?;
+    join_at(root, &address, Some(&code), Some(&expected))?;
+    Ok(address)
+}
+
+fn join_at(
+    root: impl AsRef<Path>,
+    address: &str,
+    pairing_code: Option<&str>,
+    expected_peer: Option<&str>,
+) -> Result<()> {
     let mut store = PeerStore::open(root)?;
     let (mut mesh, mut socket, server) = connect(&store, address)?;
+    if expected_peer.is_some_and(|expected| server.to_string() != expected) {
+        return Err(Error::Invalid("invite host identity does not match"));
+    }
     synchronize(&mut store, &mut mesh, &mut socket, server, pairing_code)?;
+    store.remember_endpoint(address)?;
     let run = store.history()?.current();
     println!(
         "JOINED peer={} via={} session={} state={} epoch={}",
@@ -118,6 +160,70 @@ pub fn join_at_with_code(
         run.epoch,
     );
     Ok(())
+}
+
+pub fn endpoint_at(root: impl AsRef<Path>) -> Result<String> {
+    PeerStore::open(root)?
+        .endpoint()
+        .map_err(|_| Error::Invalid("no remembered peer; use `c9 join INVITE` or start `c9 host`"))
+}
+
+/// Detach this profile without pretending to revoke its admitted authority.
+pub fn leave_at(root: impl AsRef<Path>) -> Result<()> {
+    let store = PeerStore::open(root)?;
+    store.history()?;
+    store.forget_endpoint()?;
+    println!("Left this connection. Identity and admitted authority remain on this device.");
+    println!("Revocation and key rotation are not implemented; no false wipe was reported.");
+    Ok(())
+}
+
+fn invite(address: String, peer: Id, code: &str) -> String {
+    let peer = peer.to_string();
+    format!(
+        "c9://{address}/{}/{}",
+        peer.strip_prefix("principal:").unwrap_or(&peer),
+        code
+    )
+}
+
+fn parse_invite(invitation: &str) -> Result<(String, String, String)> {
+    let fields = invitation
+        .strip_prefix("c9://")
+        .ok_or(Error::Invalid("invite must begin with c9://"))?
+        .split('/')
+        .collect::<Vec<_>>();
+    if fields.len() != 3
+        || fields[0].is_empty()
+        || fields[1].len() != 64
+        || !fields[1].bytes().all(|byte| byte.is_ascii_hexdigit())
+        || fields[2].is_empty()
+    {
+        return Err(Error::Invalid("malformed C9 invite"));
+    }
+    Ok((
+        fields[0].to_owned(),
+        format!("principal:{}", fields[1].to_ascii_lowercase()),
+        fields[2].to_owned(),
+    ))
+}
+
+fn advertised_address(bound: SocketAddr) -> String {
+    if let Ok(address) = std::env::var("C9_ADVERTISE")
+        && !address.is_empty()
+    {
+        return address;
+    }
+    if !bound.ip().is_unspecified() {
+        return bound.to_string();
+    }
+    UdpSocket::bind("0.0.0.0:0")
+        .and_then(|socket| {
+            socket.connect("192.0.2.1:9")?;
+            socket.local_addr()
+        })
+        .map(|address| SocketAddr::new(address.ip(), bound.port()).to_string())
+        .unwrap_or_else(|_| format!("127.0.0.1:{}", bound.port()))
 }
 
 pub fn status_at(root: impl AsRef<Path>) -> Result<()> {
@@ -138,6 +244,9 @@ pub fn status_at(root: impl AsRef<Path>) -> Result<()> {
         }
     );
     println!("This device: {role}");
+    if let Ok(endpoint) = store.endpoint() {
+        println!("Peer: {endpoint}");
+    }
     let things = things(&store)?;
     let local = things.values().filter(|id| store.has_blob(**id)).count();
     println!(
@@ -151,6 +260,31 @@ pub fn status_at(root: impl AsRef<Path>) -> Result<()> {
         things.len()
     );
     Ok(())
+}
+
+pub fn access_at(root: impl AsRef<Path>) -> Result<()> {
+    let store = PeerStore::open(root)?;
+    let run = store.history()?.current();
+    println!("Access: {} admitted devices", run.admission.devices().len());
+    for device in run.admission.devices() {
+        let role = if *device == run.owner {
+            "owner"
+        } else {
+            "member"
+        };
+        let here = if *device == store.identity().id() {
+            " (this device)"
+        } else {
+            ""
+        };
+        println!("- {} {role}{here}", short_id(*device));
+    }
+    println!("Revocation: unavailable; admission is add-only in this version.");
+    Ok(())
+}
+
+pub fn history_at(root: impl AsRef<Path>) -> Result<()> {
+    print_history(&PeerStore::open(root)?)
 }
 
 pub fn status_ids_at(root: impl AsRef<Path>) -> Result<()> {
@@ -219,8 +353,14 @@ pub fn shell_at_with_code(
     pairing_code: Option<&str>,
 ) -> Result<()> {
     let root = root.as_ref().to_path_buf();
+    join_at_with_code(&root, initial_address, pairing_code)?;
+    shell_attached_at(root, initial_address)
+}
+
+/// Open the human prompt after a successful join without repeating admission.
+pub fn shell_attached_at(root: impl AsRef<Path>, initial_address: &str) -> Result<()> {
+    let root = root.as_ref().to_path_buf();
     let mut address = initial_address.to_owned();
-    join_at_with_code(&root, &address, pairing_code)?;
     println!("C9 SHELL {} @ {address} (help, exit)", root.display());
     loop {
         print!("c9> ");
@@ -242,7 +382,7 @@ pub fn shell_at_with_code(
             ["exit" | "quit"] => break,
             ["help" | "?"] => {
                 println!(
-                    "ls\nls things\ncat NAME\nput FILE\nfetch NAME\nread NAME OUTPUT\nstatus\nwhy\ncpu | gpu | all\nconnect ADDRESS [PAIRING_CODE]\nexit"
+                    "ls\nls things\ncat NAME\ncp FILE things/\ncp things/NAME OUTPUT\nput FILE\nfetch NAME\nread NAME OUTPUT\nstatus\naccess\nhistory\nwhy\ncpu | gpu | all\nconnect ADDRESS [PAIRING_CODE]\nexit"
                 );
                 Ok(())
             }
@@ -269,10 +409,17 @@ pub fn shell_at_with_code(
                 Ok(())
             }
             ["put", path] => put_at(&root, &address, path),
+            ["cp", path, "things" | "things/"] => put_at(&root, &address, path),
+            ["cp", source, output] if source.starts_with("things/") => {
+                let name = &source["things/".len()..];
+                fetch_at(&root, &address, name).and_then(|_| read_at(&root, name, output))
+            }
             ["fetch", name] => fetch_at(&root, &address, name),
             ["read", name, output] => read_at(&root, name, output),
             ["status"] => status_at(&root),
-            ["why"] | ["history"] => why_at(&root),
+            ["access"] => access_at(&root),
+            ["history"] => history_at(&root),
+            ["why"] => why_at(&root),
             [backend @ ("cpu" | "gpu" | "all")] => {
                 compute_at(&root, &address, backend, 8_192, 8, 7)
             }
@@ -498,6 +645,49 @@ pub fn actor_new_at(root: impl AsRef<Path>, output: impl AsRef<Path>) -> Result<
     fs::write(output.as_ref(), record.encode().map_err(Error::external)?)?;
     println!("Created portable Actor: {}", output.as_ref().display());
     println!("Behavior: returns its argument; ambient authority: none");
+    Ok(())
+}
+
+/// Deliberately expose one loopback TCP service to the local network for a
+/// bounded time. This is a foreground LAN proxy, not a claim of global relay.
+pub fn publish_lan_at(port: u16, seconds: u64) -> Result<()> {
+    if port == 0 || seconds == 0 || seconds > 86_400 {
+        return Err(Error::Invalid("publish requires PORT and --for 1s..24h"));
+    }
+    let listener = TcpListener::bind("0.0.0.0:0")?;
+    listener.set_nonblocking(true)?;
+    let bound = listener.local_addr()?;
+    println!(
+        "PUBLISHED lan=tcp://{} target=127.0.0.1:{port} expires_in={seconds}s",
+        advertised_address(bound)
+    );
+    println!("Scope: local network only; no TLS, relay, or global reachability is implied.");
+    let expires = SystemTime::now() + Duration::from_secs(seconds);
+    while SystemTime::now() < expires {
+        match listener.accept() {
+            Ok((incoming, _)) => {
+                thread::spawn(move || {
+                    if let Ok(outgoing) = TcpStream::connect(("127.0.0.1", port)) {
+                        let _ = relay(incoming, outgoing);
+                    }
+                });
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    println!("STOPPED publication expired");
+    Ok(())
+}
+
+fn relay(mut incoming: TcpStream, mut outgoing: TcpStream) -> io::Result<()> {
+    let mut incoming_read = incoming.try_clone()?;
+    let mut outgoing_write = outgoing.try_clone()?;
+    let upload = thread::spawn(move || io::copy(&mut incoming_read, &mut outgoing_write));
+    let _ = io::copy(&mut outgoing, &mut incoming)?;
+    let _ = upload.join();
     Ok(())
 }
 

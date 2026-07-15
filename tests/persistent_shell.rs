@@ -19,6 +19,7 @@ fn one_shell_runs_multiple_scoped_commands() {
     let alice = root.join("alice");
     let bob = root.join("bob");
     let note = root.join("note.txt");
+    let restored = root.join("restored.txt");
     fs::create_dir_all(&root).unwrap();
     fs::write(&note, b"one useful Thing\n").unwrap();
 
@@ -49,8 +50,9 @@ fn one_shell_runs_multiple_scoped_commands() {
         .spawn()
         .unwrap();
     let commands = format!(
-        "ls\nput {}\nls things\ncat note.txt\nwhy\nconnect {address}\ncpu\nstatus\ncat world\nexit\n",
-        note.display()
+        "ls\ncp {} things/\nls things\ncat note.txt\nwhy\ncp things/note.txt {}\nconnect {address}\ncpu\nstatus\ncat world\nexit\n",
+        note.display(),
+        restored.display()
     );
     shell
         .stdin
@@ -77,6 +79,7 @@ fn one_shell_runs_multiple_scoped_commands() {
     assert!(output.matches("World: persistent shell test").count() >= 2);
     assert!(output.contains("COMPUTED lease=exclusive backend=cpu"));
     assert!(output.ends_with("DETACHED\n"));
+    assert_eq!(fs::read(restored).unwrap(), b"one useful Thing\n");
 
     fs::remove_dir_all(root).unwrap();
 }

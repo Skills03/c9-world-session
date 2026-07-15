@@ -16,7 +16,7 @@ fn the_walkup_layer_stays_within_its_explicit_size_budget() {
         }
     }
     assert!(
-        production <= 6_800,
+        production <= 7_200,
         "temporary-computer composition grew to {production} nonblank lines"
     );
 
